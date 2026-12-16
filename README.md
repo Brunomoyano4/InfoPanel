@@ -53,11 +53,11 @@ Requisitos: x86_64 con systemd. Opcionales: `pciutils` y `dmidecode` (nombres de
 2. Ingresar el PIN. El dispositivo queda vinculado y no vuelve a pedirlo.
 3. La primera vez, un tutorial muestra cada parte de la app.
 
-Cada PC tiene su propio PIN, sus certificados y sus dashboards. Para sumar otra PC, tocar el nombre de la PC arriba a la izquierda: aparecen las que tienen InfoPanel en la red, o se agregan por dirección.
+Cada PC tiene su propio PIN y sus dashboards. Para sumar otra PC, tocar el nombre de la PC arriba a la izquierda: aparecen las que tienen InfoPanel en la red, o se agregan por dirección. Las PCs quedan agendadas: si una cambia de IP o de puerto, la app la vuelve a encontrar sola (o al cargar su dirección nueva, sin pedir el PIN).
 
 ### Instalarlo como app
 
-Chrome y Safari solo instalan una web como app si va por HTTPS. InfoPanel genera su propio certificado, y en el celu hay que instalarlo **una vez por PC**:
+Chrome y Safari solo instalan una web como app si va por HTTPS. InfoPanel genera su propio certificado, y en el celu hay que instalarlo **una sola vez**: las PCs que se vinculan después desde la app pasan a usar el mismo.
 
 1. Abrir la página de instalación: **Conectar un celular (QR)** en la bandeja, o el aviso "Instalar como app" de la pestaña Panel.
 2. Descargar el certificado e instalarlo como **Certificado de CA** (la página muestra los pasos para Android, iPhone/iPad, Windows o Mac).

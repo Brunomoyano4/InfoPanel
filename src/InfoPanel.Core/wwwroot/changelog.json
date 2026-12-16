@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.6.0",
+    "date": "2026-12-16",
+    "items": [
+      "Las PCs vinculadas quedan agendadas: si una cambia de IP o de puerto, la app la encuentra sola, y al cargar su dirección nueva no vuelve a pedir el PIN.",
+      "Un solo certificado para todas las PCs: al vincular una PC nueva desde la app, pasa a usar el certificado de la PC actual, así no hace falta instalar otro en el celu.",
+      "Vincular otra PC funciona desde la app instalada, sin abrir el navegador, y si el celu todavía no confía en ella se puede probar de nuevo ahí mismo.",
+      "En la lista de PCs se ve cuáles están sin conexión o no tienen el certificado, con un botón para pasarles el de la PC actual.",
+      "Si la PC cambia de IP mientras está prendida, renueva su certificado sola, sin reiniciar."
+    ]
+  },
+  {
     "version": "1.5.1",
     "date": "2026-10-28",
     "items": [

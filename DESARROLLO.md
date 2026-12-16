@@ -66,8 +66,9 @@ src/InfoPanel.Core/            Común: servidor, API, web, vinculación, certifi
 │                              (hardware, sistema, controles, ASUS, TDP, pantallas, inicio, apps, actualización)
 ├── Services/
 │   ├── AuthService.cs         PIN, tokens y config.json
-│   ├── CertificateService.cs  CA propia y certificado HTTPS (certs/)
+│   ├── CertificateService.cs  CA compartida y certificado HTTPS (certs/), renovación por cambio de IP
 │   ├── DiscoveryService.cs    Anuncio y descubrimiento de PCs por UDP
+│   ├── PeerLinkService.cs     Vincular otras PCs de servidor a servidor y pasarles la CA
 │   ├── DashboardService.cs    Dashboards personalizados (dashboards.json)
 │   ├── ProcessSampler.cs      Procesos con su CPU y memoria
 │   ├── TelemetryHub.cs        Clientes WebSocket
@@ -125,8 +126,12 @@ El WebSocket `/ws` espera el token como primer mensaje y luego envía un JSON po
 | Método | Ruta | Cuerpo |
 |---|---|---|
 | POST | `/api/pair` | `{ pin }` → `{ token }` |
-| GET | `/api/hello` | — → `{ app, id, name, port, httpsPort, https[] }` (público) |
+| GET | `/api/hello` | — → `{ app, id, name, port, httpsPort, https[], ca, paired }` (público) |
 | GET | `/api/peers` | — → otras PCs con InfoPanel en la red |
+| POST | `/api/peers/probe` | `{ address }` → `{ id, name, host, port, httpsPort, ca, paired }` de la PC en esa dirección |
+| POST | `/api/peers/link` | `{ address, pin, shareCa }` → `{ id, name, host, port, httpsPort, ca, token, caShared, caError }` |
+| POST | `/api/peers/share-ca` | `{ host, httpsPort, token }` le pasa la CA de esta PC a otra ya vinculada |
+| POST | `/api/ca/adopt` | `{ pfx }` (base64, con clave privada) pasa a usar esa CA |
 | GET | `/api/info` | — → incluye `platform` (`windows` o `linux`) |
 | POST | `/api/audio` | `{ volume?, mute? }` |
 | POST | `/api/brightness` | `{ value }` |
@@ -195,9 +200,10 @@ La carpeta "Inicio" o la clave `Run` no sirven, porque Windows no lanza desde ah
 
 Chrome (y Safari) solo instalan una web como app (pantalla completa, ícono propio, sin barra del navegador) si va por HTTPS. Sin servicios externos, InfoPanel resuelve el HTTPS así:
 
-- Cada PC genera su propia **autoridad de certificación (CA)**, válida 10 años, y un **certificado de servidor** firmado por ella con sus IPs y nombres, válido 800 días. Se guardan en `certs/` junto al ejecutable.
-- Si cambia la IP de la PC, al arrancar se emite un certificado de servidor nuevo con la misma CA, así que en el celu no hay que hacer nada.
-- En el celu se instala la CA **una vez por PC**:
+- La primera PC genera una **autoridad de certificación (CA)**, válida 10 años, y cada PC tiene un **certificado de servidor** firmado por ella con sus IPs y nombres, válido 800 días. Se guardan en `certs/` junto al ejecutable.
+- **Una sola CA para todas las PCs**: al vincular una PC nueva desde la app, la PC actual le pasa su CA (con la clave privada, por HTTPS) y la nueva emite su certificado con ella. Así el celu instala un solo certificado y confía en todas. La CA anterior queda en `certs/ca.old.pfx`. Si la PC nueva ya tenía otros dispositivos vinculados, la app pregunta antes, porque esos dejarían de confiar en ella por HTTPS.
+- Si cambia la IP de la PC, se emite un certificado de servidor nuevo con la misma CA (se revisa cada minuto, sin reiniciar), así que en el celu no hay que hacer nada. Kestrel pide el certificado en cada conexión, por eso también se cambia en caliente al adoptar otra CA.
+- En el celu se instala la CA **una vez** (desde cualquiera de las PCs):
   1. Abrir la página de instalación: **Conectar un celular (QR)** en el ícono de la bandeja, o el aviso "Instalar como app" de la pestaña Panel (solo aparece por HTTP y se puede cerrar con ✕). Es `http://IP:5055/setup.html`.
   2. Descargar el certificado e instalarlo como **Certificado de CA**. La página detecta el dispositivo (Android, iPhone/iPad, Windows o Mac) y muestra solo sus pasos, también para instalar la app; los de otros dispositivos quedan a un toque.
   3. **Probar** la conexión segura y **Abrir InfoPanel seguro** (`https://IP:5056`).
@@ -206,7 +212,7 @@ Chrome (y Safari) solo instalan una web como app (pantalla completa, ícono prop
 
 Notas:
 
-- `certs/ca.pfx` contiene la clave privada de la CA: quien la tenga podría hacerse pasar por esa PC ante los celulares que confían en ella. No compartirla ni subirla a ningún lado. Si se borra la carpeta `certs/`, se generan certificados nuevos y hay que reinstalar la CA en los celulares.
+- `certs/ca.pfx` contiene la clave privada de la CA: quien la tenga podría hacerse pasar por esas PCs ante los celulares que confían en ella. Solo se pasa a otra PC cuando un dispositivo vinculado lo pide al vincularla o con **Usar el de…**. No compartirla ni subirla a ningún lado. Si se borra la carpeta `certs/`, se generan certificados nuevos y hay que reinstalar la CA en los celulares.
 - La app instalada queda atada a la dirección con la que se instaló (`https://IP:5056`). Si el router le da otra IP a la PC, hay que abrirla de nuevo con la IP nueva. Para evitarlo, conviene reservarle una IP fija a la PC en el router (reserva DHCP).
 - Por HTTP todo sigue funcionando igual, solo que como página web.
 
@@ -214,16 +220,18 @@ Notas:
 
 Una sola app maneja todas las PCs. Tocando el nombre de la PC (arriba a la izquierda) se abre el selector:
 
-- **Mis PCs**: las vinculadas. **Usar** cambia de PC; **✕** la quita de la lista.
+- **Mis PCs**: las vinculadas, agendadas por su id. **Usar** cambia de PC; **✕** la quita de la lista. Debajo de cada una se ve si cambió de dirección (y ya se actualizó), si está **sin conexión**, o si este dispositivo **no confía en su certificado**; en ese caso, **Usar el de…** le pasa la CA de la PC actual.
 - **En esta red**: otras PCs con InfoPanel abierto, encontradas automáticamente. **Vincular** pide el PIN de esa PC.
-- **Agregar por dirección**: IP o `IP:puerto`, para redes donde el descubrimiento no llega (por ejemplo, otra subred o VPN).
+- **Agregar por dirección**: IP o `IP:puerto`, para redes donde el descubrimiento no llega (por ejemplo, otra subred o VPN). Si la dirección es de una PC ya agendada, solo se actualiza su dirección, sin pedir el PIN.
 
 Cómo funciona:
 
 - **Descubrimiento**: cada PC anuncia por UDP broadcast (puerto 5057) su id, nombre y puertos cada 5 s, y guarda los anuncios de las demás. El navegador no puede escuchar la red, así que le pide la lista a la PC a la que está conectado (`/api/peers`). Una PC deja de aparecer a los 20 s sin anuncios.
+- **PCs agendadas**: si una PC no responde (al abrirla o después de 3 reconexiones fallidas), la app les pregunta a las demás vinculadas si la ven en la red (`/api/peers`) con otra IP o puerto, y actualiza su dirección sin volver a vincularla.
+- **Vincular desde la PC actual**: la app no habla con la PC nueva hasta tener todo listo. Le pide a la PC actual que la identifique (`/api/peers/probe`) y que se vincule con su PIN (`/api/peers/link`), de servidor a servidor por HTTPS sin validar el certificado de la nueva (todavía es de otra CA). La PC actual le devuelve el token a la app y le pasa su CA a la nueva. Si la PC actual tiene una versión anterior o no responde, la app vincula directo como antes.
 - **Conexión directa**: la app habla directo con cada PC (API y WebSocket). Para eso las PCs aceptan pedidos de otros orígenes (CORS). No hay cookies: cada PC exige su propio token, que se obtiene con su PIN.
 - **Por PC**: cada PC tiene sus propios dashboards; el dashboard elegido se recuerda por PC.
-- Desde la app instalada (HTTPS), cada PC nueva necesita también su certificado instalado en el celu. Si falta, el selector lo avisa con el enlace a la página de instalación de esa PC.
+- Desde la app instalada (HTTPS), si después de vincular este dispositivo todavía no confía en la PC nueva, el selector lo explica y ofrece **Probar de nuevo** sin salir de la app. Chrome en Android a veces no toma un certificado recién instalado hasta cerrarlo del todo.
 - Los dispositivos ya vinculados antes de esta versión se migran solos: su sesión pasa a ser la primera PC de la lista.
 
 ### Panel (dashboards personalizables)
@@ -447,6 +455,7 @@ No hay control de pantallas, modos ASUS, TDP ni lista de aplicaciones: la web oc
 | Apps | 114 apps listadas; íconos con transparencia; Calculadora abierta desde el widget sin admin; ids fuera de la lista rechazados |
 | HTTPS | Cadena validada con OpenSSL contra la CA propia; el certificado incluye la IP, `localhost` y el nombre de la PC |
 | Descubrimiento | Una PC simulada por UDP aparece en `/api/peers` y en el selector; los paquetes inválidos se ignoran |
+| PCs agendadas y CA compartida (2.ª prueba, dos instancias de Linux en WSL) | La PC actual vincula a otra con su PIN y le pasa su CA: la otra cambia su certificado sin reiniciar y valida con OpenSSL contra la CA de la primera; PIN incorrecto y CA inválida rechazados. La app reubicó sola una PC que cambió de puerto, reconoció una PC agendada por dirección sin pedir PIN y mostró "Sin conexión" con la otra apagada. No probado: el flujo HTTPS en un celu real (aviso de certificado y **Usar el de…**) |
 | Varias PCs | Sesión anterior migrada; vinculación por dirección entre orígenes (PIN incorrecto rechazado); API y WebSocket hacia la PC elegida |
 | App instalada en un celu real | No probada (requiere instalar la CA en el teléfono) |
 | Salida de audio | No probada (el Ally tiene un solo dispositivo de salida) |

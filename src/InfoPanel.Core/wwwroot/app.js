@@ -316,6 +316,7 @@ async function act(path, body, okMsg) {
   }
 }
 
+let wsFails = 0;
 function connect() {
   const target = base || location.origin;
   const socket = new WebSocket(target.replace(/^http/, 'ws') + '/ws');
@@ -323,6 +324,7 @@ function connect() {
   socket.onopen = () => socket.send(token);
   socket.onmessage = e => {
     if (ws !== socket) return; // conexión de una PC anterior
+    wsFails = 0;
     setStatus(true);
     onData(JSON.parse(e.data));
   };
@@ -330,8 +332,38 @@ function connect() {
     if (ws !== socket) return;
     setStatus(false);
     if (e.code === 1008) return unpairCurrent('La PC desvinculó este dispositivo');
-    setTimeout(() => { if (ws === socket) connect(); }, 2000);
+    setTimeout(async () => {
+      if (ws !== socket) return;
+      // Después de varios intentos, se busca si la PC cambió de IP o de puerto
+      if (++wsFails % 3 === 0 && await relocatePc(pcId) && ws === socket) useCurrentPc();
+      if (ws === socket) connect();
+    }, 2000);
   };
+}
+
+const fetchT = (url, opts = {}, ms = 3000) => fetch(url, { ...opts, cache: 'no-store', signal: AbortSignal.timeout(ms) });
+const pcUrl = (host, port, httpsPort) => location.protocol === 'https:' ? `https://${host}:${httpsPort}` : `http://${host}:${port}`;
+
+/**
+ * Las PCs quedan agendadas por su id: si una no responde, se pregunta a las demás vinculadas si la ven
+ * en la red (anuncio UDP) con otra IP o puerto, y se actualiza su dirección sin volver a vincularla.
+ */
+async function relocatePc(id) {
+  const pc = pcs.find(p => p.id === id);
+  if (!pc) return false;
+  for (const s of pcs.filter(p => p.id !== id && p.token)) {
+    try {
+      const r = await fetchT((s.url || location.origin) + '/api/peers', { headers: { Authorization: 'Bearer ' + s.token } });
+      const peer = r.ok && (await r.json()).find(p => p.id === id);
+      if (!peer) continue;
+      const url = pcUrl(peer.ip, peer.port, peer.httpsPort);
+      if (url === pc.url) return false;
+      pc.url = url;
+      savePcs();
+      return true;
+    } catch { }
+  }
+  return false;
 }
 
 function disconnect() {
@@ -394,6 +426,12 @@ async function start() {
     $('#cpu-name').textContent = info.cpu;
     await loadDashboards();
   } catch (e) {
+    const id = pcId;
+    if (token && await relocatePc(id) && pcId === id) {
+      useCurrentPc();
+      toast(`${pcs.find(p => p.id === id)?.name || 'La PC'} cambió de dirección: ${base.replace(/^https?:\/\//, '')}`);
+      return start();
+    }
     toast(`No se pudo conectar con ${pcs.find(p => p.id === pcId)?.name || 'la PC'}: ${e.message === 'Failed to fetch' ? 'no responde' : e.message}`);
     // Se reintenta solo, por si la PC estaba apagada o cambió de red
     setTimeout(() => { if (!info && token) start(); }, 5000);
@@ -430,14 +468,18 @@ $('#machine').onclick = () => openPcs();
 
 async function openPcs() {
   const secure = location.protocol === 'https:';
-  const urlFor = (ip, port, httpsPort) => secure ? `https://${ip}:${httpsPort}` : `http://${ip}:${port}`;
+  const cur = pcs.find(p => p.id === pcId);
+  const hostOf = url => url.replace(/^https?:\/\//, '').split(':')[0];
   let peers = [];
   try { peers = (await api('/peers')).filter(p => !pcs.some(x => x.id === p.id)); } catch { }
+  // CA de la PC actual: las PCs con otra son las que piden instalar otro certificado
+  let curCa = null;
+  try { curCa = (await (await fetchT((base || location.origin) + '/api/hello')).json()).ca || null; } catch { }
 
   openModal('PCs', `
     <div class="pc-list">${pcs.map(p => `
-      <div class="pc ${p.id === pcId ? 'on' : ''}">
-        <div><b>${esc(p.name)}</b><small>${esc(p.url.replace(/^https?:\/\//, ''))}</small></div>
+      <div class="pc ${p.id === pcId ? 'on' : ''}" data-pc="${esc(p.id)}">
+        <div><b>${esc(p.name)}</b><small>${esc(p.url.replace(/^https?:\/\//, ''))}</small><small class="pc-state"></small></div>
         <div class="btns">${p.id === pcId ? '<span class="badge">Actual</span>' : `<button class="btn sm primary" data-use="${esc(p.id)}">Usar</button>`}
           <button class="btn sm danger" data-forget="${esc(p.id)}" aria-label="Quitar">✕</button></div>
       </div>`).join('')}</div>
@@ -445,7 +487,7 @@ async function openPcs() {
     <div class="pc-list">${peers.map(p => `
       <div class="pc">
         <div><b>${esc(p.name)}</b><small>${esc(p.ip)}</small></div>
-        <button class="btn sm" data-link="${esc(urlFor(p.ip, p.port, p.httpsPort))}" data-setup="http://${esc(p.ip)}:${p.port}/setup.html">Vincular</button>
+        <button class="btn sm" data-link="${esc(p.ip)}:${p.port}">Vincular</button>
       </div>`).join('') || '<p class="note">No se encontraron otras PCs con InfoPanel. Tienen que estar encendidas, en la misma red y con InfoPanel abierto.</p>'}</div>
     <h4 class="modal-sub">Agregar por dirección</h4>
     <form class="inline" id="pc-add">
@@ -454,25 +496,112 @@ async function openPcs() {
     </form>
     <p class="note" id="pc-msg"></p>`, body => {
     const msg = html => $('#pc-msg', body).innerHTML = html;
-    const link = async (url, setup) => {
+
+    // Estado de cada PC agendada: responde, cambió de dirección, no confía en su certificado o está apagada
+    const check = async p => {
+      const row = $(`[data-pc="${CSS.escape(p.id)}"]`, body);
+      if (!row || p.id === pcId) return;
+      const state = $('.pc-state', row);
+      state.textContent = 'Comprobando…';
+      const ok = async () => { try { return (await fetchT(p.url + '/api/hello')).ok; } catch { return false; } };
+      if (await ok()) return state.textContent = '';
+      if (await relocatePc(p.id)) {
+        $('small', row).textContent = p.url.replace(/^https?:\/\//, '');
+        if (await ok()) return state.textContent = 'Cambió de dirección: actualizada';
+      }
+      // La PC actual la busca de servidor a servidor: si la encuentra, lo que falla es el certificado
+      let hello = null;
+      try { hello = await api('/peers/probe', { address: hostOf(p.url) }); } catch { }
+      if (!hello) return state.textContent = 'Sin conexión';
+      if (!secure) return state.textContent = 'No responde';
+      state.innerHTML = 'Este dispositivo no confía en su certificado'
+        + (curCa && hello.ca && hello.ca !== curCa && cur
+          ? ` <button class="btn sm" data-share="${esc(p.id)}">Usar el de ${esc(cur.name)}</button>` : '');
+    };
+    pcs.forEach(check);
+
+    // Después de vincular: si este dispositivo todavía no confía en el certificado de la PC, se explica y se prueba acá mismo
+    const tryOpen = async (pc, hint) => {
+      try {
+        if ((await fetchT(pc.url + '/api/hello')).ok) {
+          closeModal();
+          toast(`${pc.name} vinculada`);
+          return switchPc(pc.id);
+        }
+      } catch { }
+      msg(`${esc(pc.name)} quedó vinculada, pero este dispositivo todavía no confía en su certificado. ${hint}
+        <br><button class="btn sm" id="pc-retry">Probar de nuevo</button>`);
+      $('#pc-retry', body).onclick = () => { msg('Probando…'); tryOpen(pc, hint); };
+    };
+
+    const link = async address => {
+      msg('Buscando…');
+      let hello;
+      try { hello = await api('/peers/probe', { address }); }
+      catch (e) {
+        // La PC actual no responde o tiene una versión sin vinculación entre PCs: se intenta directo
+        if (e.message !== 'No se encontró InfoPanel en esa dirección') return linkDirect(address);
+        return msg('No se encontró InfoPanel en esa dirección. Verificá la IP y que InfoPanel esté abierto en esa PC.');
+      }
+      const url = pcUrl(hello.host, hello.port, hello.httpsPort);
+      // Ya agendada (por ejemplo, cambió de IP): se actualiza la dirección y se sigue usando su vínculo
+      const known = pcs.find(p => p.id === hello.id);
+      if (known?.token) {
+        known.url = url;
+        known.name = hello.name;
+        savePcs();
+        try {
+          const r = await fetchT(url + '/api/info', { headers: { Authorization: 'Bearer ' + known.token } });
+          if (r.ok) { closeModal(); toast(`${known.name}: dirección actualizada`); return switchPc(known.id); }
+          if (r.status !== 401) throw new Error();
+        } catch {
+          return tryOpen(known, 'Instalá su certificado o usá el de la PC actual desde la lista de arriba.');
+        }
+      }
+      const pin = prompt(`PIN de ${hello.name} (figura en el menú de su ícono en la bandeja, o con "infopanel pin" en Linux)`);
+      if (!pin) return msg('');
+      // Se le pasa la CA de la PC actual, así el celu confía en las dos con un solo certificado. Si ya tenía
+      // otros dispositivos vinculados, esos dejarían de confiar en ella: se pregunta antes.
+      let share = !!curCa && hello.ca !== curCa;
+      if (share && hello.paired) share = secure && confirm(`${hello.name} ya tiene otros dispositivos vinculados. ¿Usar el certificado de ${cur?.name || 'esta PC'} también en ${hello.name}? Así este dispositivo no necesita instalar otro, pero los otros que se conectan por HTTPS a ${hello.name} van a tener que instalar el de ${cur?.name || 'esta PC'}.`);
+      msg('Vinculando…');
+      let r;
+      try { r = await api('/peers/link', { address: `${hello.host}:${hello.port}`, pin: pin.trim(), shareCa: share }); }
+      catch (e) { return msg(esc(e.message) + '.'); }
+      const pc = { id: r.id, name: r.name, url, token: r.token };
+      pcs = [...pcs.filter(p => p.id !== pc.id), pc];
+      savePcs();
+      const setup = `http://${hello.host}:${hello.port}/setup.html`;
+      tryOpen(pc, r.caShared
+        ? 'Usa el mismo certificado que esta PC: cerrá la app y Chrome del todo (también desde las apps recientes) y volvé a abrirla.'
+        : `${r.caError ? esc(r.caError) + '. ' : ''}Instalá su certificado desde <a href="${esc(setup)}" target="_blank">${esc(setup)}</a>, cerrá Chrome del todo y volvé a probar.`);
+    };
+
+    // Vinculación directa desde el navegador (versiones anteriores, o si la PC actual no responde)
+    const linkDirect = async address => {
+      const [host, port] = address.split(':');
+      const url = secure ? `https://${host}:${port && port !== '5055' ? port : 5056}` : `http://${host}:${port || 5055}`;
       const pin = prompt('PIN de esa PC (figura en el menú de su ícono en la bandeja)');
-      if (!pin) return;
+      if (!pin) return msg('');
       msg('Conectando…');
       try {
         const pc = await pairPc(url, pin.trim());
+        savePcs();
         closeModal();
         toast(`${pc.name} vinculada`);
         switchPc(pc.id);
       } catch (e) {
-        // Un error de red en HTTPS suele ser el certificado de esa PC todavía no instalado
+        const setup = `http://${host}:5055/setup.html`;
         msg(e.message === 'PIN incorrecto' ? 'PIN incorrecto.'
-          : `No se pudo conectar. ${secure ? `Si es la primera vez, instalá el certificado de esa PC desde <a href="${esc(setup)}" target="_blank">${esc(setup)}</a> y probá de nuevo.` : 'Verificá la dirección y que InfoPanel esté abierto.'}`);
+          : `No se pudo conectar. ${secure ? `Si es la primera vez, instalá el certificado de esa PC desde <a href="${esc(setup)}" target="_blank">${esc(setup)}</a>, cerrá Chrome del todo y probá de nuevo.` : 'Verificá la dirección y que InfoPanel esté abierto.'}`);
       }
     };
-    body.onclick = e => {
+
+    body.onclick = async e => {
       const use = e.target.closest('[data-use]');
       const forget = e.target.closest('[data-forget]');
       const lnk = e.target.closest('[data-link]');
+      const share = e.target.closest('[data-share]');
       if (use) { closeModal(); switchPc(use.dataset.use); }
       if (forget && confirm('¿Quitar esta PC de la lista? Habrá que volver a vincularla con su PIN.')) {
         const wasCurrent = forget.dataset.forget === pcId;
@@ -481,14 +610,26 @@ async function openPcs() {
         closeModal();
         if (wasCurrent) switchPc(pcs[0]?.id || null); else openPcs();
       }
-      if (lnk) link(lnk.dataset.link, lnk.dataset.setup);
+      if (lnk) link(lnk.dataset.link);
+      if (share) {
+        const p = pcs.find(x => x.id === share.dataset.share);
+        if (!p || !confirm(`¿Usar el certificado de ${cur.name} en ${p.name}? Los dispositivos que ya instalaron el de ${p.name} van a tener que instalar el de ${cur.name} para conectarse por HTTPS.`)) return;
+        share.disabled = true;
+        const host = hostOf(p.url);
+        try {
+          const hello = await api('/peers/probe', { address: host });
+          await api('/peers/share-ca', { host, httpsPort: hello.httpsPort, token: p.token });
+          toast(`${p.name} ahora usa el certificado de ${cur.name}`);
+          check(p);
+        } catch (err) {
+          toast(err.message);
+          share.disabled = false;
+        }
+      }
     };
     $('#pc-add', body).onsubmit = e => {
       e.preventDefault();
-      const addr = new FormData(e.target).get('addr').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-      const [host, port] = addr.split(':');
-      const url = secure ? `https://${host}:${port || 5056}` : `http://${host}:${port || 5055}`;
-      link(url, `http://${host}:5055/setup.html`);
+      link(new FormData(e.target).get('addr').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, ''));
     };
   });
 }

@@ -26,7 +26,8 @@ public static class InfoPanelServer
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.ListenAnyIP(auth.Config.Port);
-            k.ListenAnyIP(auth.Config.HttpsPort, l => l.UseHttps(certs.Server));
+            // El certificado se pide en cada conexión: cambia si cambia la IP o si esta PC adopta otra CA
+            k.ListenAnyIP(auth.Config.HttpsPort, l => l.UseHttps(o => o.ServerCertificateSelector = (_, _) => certs.Server));
         });
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         // Al salir no espera a que se desconecten los WebSocket abiertos
@@ -35,6 +36,7 @@ public static class InfoPanelServer
         builder.Services.AddSingleton(auth);
         builder.Services.AddSingleton(certs);
         builder.Services.AddSingleton(json);
+        builder.Services.AddSingleton<PeerLinkService>();
         builder.Services.AddSingleton<DiscoveryService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscoveryService>());
         builder.Services.AddSingleton<DashboardService>();
@@ -127,10 +129,29 @@ public static class InfoPanelServer
             port = auth.Config.Port,
             httpsPort = auth.Config.HttpsPort,
             https = LocalHttpsUrls(auth.Config.HttpsPort),
+            // CA que usa (las PCs con la misma comparten el certificado del celu) y si ya tiene dispositivos vinculados
+            ca = certs.CaId,
+            paired = auth.HasDevices,
         });
 
         // Otras PCs con InfoPanel encontradas en la red
         api.MapGet("/peers", (DiscoveryService d) => d.GetPeers());
+
+        // Otras PCs vistas desde esta: identificar una dirección, vincular con su PIN y pasarle la CA
+        api.MapPost("/peers/probe", async (AddressRequest r, PeerLinkService p) =>
+            await p.ProbeAsync(r.Address) is { } h ? Results.Ok(h) : Results.BadRequest(new { error = "No se encontró InfoPanel en esa dirección" }));
+        api.MapPost("/peers/link", async (PeerLinkRequest r, PeerLinkService p) =>
+            await p.LinkAsync(r.Address, r.Pin, r.ShareCa) is var (link, error) && link is not null ? Results.Ok(link) : Results.BadRequest(new { error }));
+        api.MapPost("/peers/share-ca", async (ShareCaRequest r, PeerLinkService p) => ErrorResult(await p.ShareCaAsync(r.Host, r.HttpsPort, r.Token)));
+
+        // Recibe la CA de otra PC (con su clave privada) y pasa a usarla
+        api.MapPost("/ca/adopt", (AdoptCaRequest r) =>
+        {
+            byte[] pfx;
+            try { pfx = Convert.FromBase64String(r.Pfx); }
+            catch { return Results.BadRequest(new { error = "Certificado inválido" }); }
+            return ErrorResult(certs.Adopt(pfx));
+        });
 
         // Certificado de la CA de esta PC para instalar en el celu (es público: no contiene la clave privada)
         app.MapGet("/ca.crt", () => Results.File(certs.CaDer, "application/x-x509-ca-cert", $"InfoPanel-{Environment.MachineName}.crt"));
@@ -222,6 +243,10 @@ public static class InfoPanelServer
 }
 
 record PairRequest(string Pin);
+record AddressRequest(string Address);
+record PeerLinkRequest(string Address, string Pin, bool ShareCa);
+record ShareCaRequest(string Host, int HttpsPort, string Token);
+record AdoptCaRequest(string Pfx);
 record AudioRequest(int? Volume, bool? Mute);
 record ValueRequest(int Value);
 record ActionRequest(string Action);

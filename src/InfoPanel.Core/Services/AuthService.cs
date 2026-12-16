@@ -74,6 +74,11 @@ public sealed class AuthService
         lock (_lock) return Config.Tokens.Contains(token);
     }
 
+    public bool HasDevices
+    {
+        get { lock (_lock) return Config.Tokens.Count > 0; }
+    }
+
     /// <summary>Revoca todos los dispositivos emparejados.</summary>
     public void RevokeAll()
     {

@@ -8,29 +8,84 @@ namespace InfoPanel.Services;
 
 /// <summary>
 /// Certificados para HTTPS en la red local, sin servicios externos:
-/// - Una autoridad (CA) propia de esta PC, válida 10 años. Se instala una vez en el celu.
+/// - Una autoridad (CA), válida 10 años. Se instala una vez en el celu. La crea la primera PC y, al vincular
+///   otras desde la app, se les pasa (Adopt), así el celu confía en todas con un solo certificado.
 /// - Un certificado de servidor firmado por esa CA con las IPs y nombres actuales de la PC.
-///   Si cambia la IP, se emite uno nuevo al arrancar (la CA no cambia, así que el celu no nota nada).
+///   Si cambia la IP (se revisa cada minuto) o la CA, se emite uno nuevo sin reiniciar: Kestrel lo pide
+///   en cada conexión (Server).
 /// Se guardan en la carpeta certs/ junto al ejecutable.
 /// </summary>
-public sealed class CertificateService
+public sealed class CertificateService : IDisposable
 {
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "certs");
     private static readonly string CaPath = Path.Combine(Dir, "ca.pfx");
+    private static readonly string CaOldPath = Path.Combine(Dir, "ca.old.pfx");
     private static readonly string ServerPath = Path.Combine(Dir, "server.pfx");
 
-    public X509Certificate2 Ca { get; }
-    public X509Certificate2 Server { get; }
+    private readonly object _lock = new();
+    private readonly Timer _ipCheck;
+    private volatile X509Certificate2 _server;
+
+    public X509Certificate2 Ca { get; private set; }
+    public X509Certificate2 Server => _server;
 
     public CertificateService()
     {
         Directory.CreateDirectory(Dir);
         Ca = LoadOrCreateCa();
-        Server = LoadOrCreateServer();
+        _server = LoadOrCreateServer(force: false);
+        _ipCheck = new Timer(_ => RenewIfIpsChanged(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
     /// <summary>Certificado de la CA (solo la parte pública) para instalar en el celu.</summary>
     public byte[] CaDer => Ca.Export(X509ContentType.Cert);
+
+    /// <summary>Identificador corto de la CA: dos PCs con el mismo usan el mismo certificado en el celu.</summary>
+    public string CaId => Ca.GetCertHashString(HashAlgorithmName.SHA256)[..16].ToLowerInvariant();
+
+    /// <summary>La CA con su clave privada, para pasarla a otra PC al vincularla.</summary>
+    public byte[] ExportCa() => Ca.Export(X509ContentType.Pfx);
+
+    /// <summary>
+    /// Pasa a usar la CA de otra PC: guarda la anterior como ca.old.pfx y emite un certificado de servidor nuevo.
+    /// Devuelve un error legible o null.
+    /// </summary>
+    public string? Adopt(byte[] pfx)
+    {
+        X509Certificate2 ca;
+        try { ca = X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.Exportable); }
+        catch { return "El certificado recibido no es válido"; }
+        var isCa = ca.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault()?.CertificateAuthority == true;
+        if (!isCa || !ca.HasPrivateKey || ca.NotAfter < DateTime.Now.AddDays(30)) return "El certificado recibido no sirve como CA";
+
+        lock (_lock)
+        {
+            if (ca.Thumbprint == Ca.Thumbprint) return null;
+            File.Copy(CaPath, CaOldPath, overwrite: true);
+            File.WriteAllBytes(CaPath, ca.Export(X509ContentType.Pfx));
+            Ca = Load(CaPath);
+            _server = LoadOrCreateServer(force: true);
+        }
+        return null;
+    }
+
+    private void RenewIfIpsChanged()
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (!Covers(_server, LocalIps())) _server = LoadOrCreateServer(force: true);
+            }
+        }
+        catch { /* se reintenta en el próximo minuto */ }
+    }
+
+    private static bool Covers(X509Certificate2 cert, List<IPAddress> ips)
+    {
+        var san = cert.Extensions.OfType<X509SubjectAlternativeNameExtension>().FirstOrDefault();
+        return san is not null && ips.All(ip => san.EnumerateIPAddresses().Contains(ip));
+    }
 
     private X509Certificate2 LoadOrCreateCa()
     {
@@ -52,17 +107,15 @@ public sealed class CertificateService
         return Load(CaPath);
     }
 
-    private X509Certificate2 LoadOrCreateServer()
+    private X509Certificate2 LoadOrCreateServer(bool force)
     {
         var ips = LocalIps();
         var names = new[] { "localhost", Environment.MachineName, Environment.MachineName + ".local" };
 
-        if (File.Exists(ServerPath))
+        if (!force && File.Exists(ServerPath))
         {
             var existing = Load(ServerPath);
-            var san = existing.Extensions.OfType<X509SubjectAlternativeNameExtension>().FirstOrDefault();
-            var covered = san is not null && ips.All(ip => san.EnumerateIPAddresses().Contains(ip));
-            if (covered && existing.Issuer == Ca.Subject && existing.NotAfter > DateTime.Now.AddDays(30)) return existing;
+            if (Covers(existing, ips) && existing.Issuer == Ca.Subject && existing.NotAfter > DateTime.Now.AddDays(30)) return existing;
         }
 
         using var key = RSA.Create(2048);
@@ -89,6 +142,8 @@ public sealed class CertificateService
     private static X509Certificate2 Load(string path) =>
         // Sin EphemeralKeySet: SslStream en Windows no acepta claves efímeras
         X509CertificateLoader.LoadPkcs12FromFile(path, null, X509KeyStorageFlags.Exportable);
+
+    public void Dispose() => _ipCheck.Dispose();
 
     /// <summary>
     /// IPv4 de esta PC alcanzables desde la red local, la principal primero.
